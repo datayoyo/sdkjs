@@ -11076,7 +11076,14 @@
 		}
 		return res;
 	};
-	Worksheet.prototype.updatePivotTable = function(pivotTable, changed, dataRow, canModifyDocument) {
+	/**
+	 * @param {CT_pivotTableDefinition} pivotTable
+	 * @param {Object} changed
+	 * @param {?{dataRow: ?PivotDataElem}} updateRes what pivotTable.updateAfterEdit returned: its dataRow is released
+	 * once the cells are written
+	 * @param {boolean} canModifyDocument
+	 */
+	Worksheet.prototype.updatePivotTable = function(pivotTable, changed, updateRes, canModifyDocument) {
 		if (!changed.data && !changed.style) {
 			return;
 		}
@@ -11086,12 +11093,16 @@
 			multiplyRange.union2(new AscCommonExcel.MultiplyRange(changed.oldRanges));
 		}
 		pivotTable.init();
-		if (changed.data && dataRow) {
+		if (changed.data && updateRes && updateRes.dataRow) {
 			var newRanges = pivotTable.getReportRanges();
 			newRanges.forEach(function(range) {
 				t.getRange3(range.r1, range.c1, range.r2, range.c2).cleanAll();
 			});
 			this.workbook.dependencyFormulas.addToChangedRanges(this.getId(), newRanges, function() {
+				// Taken from the result: the data tree is as big as the pivot's source, and nothing reads it once the
+				// cells are written (styling and refresh-all's next pivots would otherwise keep it).
+				var dataRow = updateRes.dataRow;
+				updateRes.dataRow = null;
 				t._updatePivotTableCells(pivotTable, dataRow);
 			});
 		}
@@ -11845,6 +11856,13 @@
 		this._updatePivotTableCellsData(pivotTable, dataRow);
 	};
 	Worksheet.prototype.updatePivotTablesStyle = function (range, canModifyDocument) {
+		try {
+			this._updatePivotTablesStyle(range, canModifyDocument);
+		} finally {
+			this.sheetMergedStyles.endPivotStyleRuns();
+		}
+	};
+	Worksheet.prototype._updatePivotTablesStyle = function (range, canModifyDocument) {
 		var t = this;
 		var pivotTable, pivotRange, pivotFields, rowFields, styleInfo, style, wholeStyle, cells, j, r, x, pos,
 			firstHeaderRow0, firstDataCol0, countC, countCWValues, countR, countD, stripe1, stripe2, items, l, item,
@@ -11871,6 +11889,7 @@
 		};
 
 		for (var i = 0; i < this.pivotTables.length; ++i) {
+			this.sheetMergedStyles.beginPivotStyleRuns();
 			grandColumn = 0;
 			pivotTable = this.pivotTables[i];
 			pivotRange = pivotTable.getRange();

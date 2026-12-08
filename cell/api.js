@@ -7417,8 +7417,7 @@ var editor;
 		if (pivotChanged.data) {
 			updateRes = pivot.updateAfterEdit();
 		}
-		let dataRow = updateRes && updateRes.dataRow;
-		let ranges = wsModel.updatePivotTable(pivot, pivotChanged, dataRow, false);
+		let ranges = wsModel.updatePivotTable(pivot, pivotChanged, updateRes, false);
 		pivot.autoFitColumnsWidth(ranges, needUpdateView);
 		let changeRes = new AscCommonExcel.PivotChangeResult(c_oAscError.ID.No, c_oAscError.ID.No, pivotChanged, ranges, updateRes);
 		this.updateWorksheetByPivotTable(pivot, changeRes, needUpdateView);
@@ -7879,13 +7878,7 @@ var editor;
 		let ranges;
 		let success = c_oAscError.ID.No === error && c_oAscError.ID.No === warning;
 		if (success) {
-			let dataRow = updateRes && updateRes.dataRow;
-			ranges = wsModel.updatePivotTable(pivot, pivotChanged, dataRow, true);
-			if (updateRes) {
-				// The cells are written. Refresh-all keeps every pivot's result until the last pivot, and a data tree is
-				// as big as its pivot's source.
-				updateRes.dataRow = null;
-			}
+			ranges = wsModel.updatePivotTable(pivot, pivotChanged, updateRes, true);
 			pivot.autoFitColumnsWidth(ranges, fitColumnsWidth);
 		} else {
 			pivot.stashEmptyReportRange();//to prevent clearTableStyle while undo

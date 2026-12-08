@@ -5929,12 +5929,56 @@ StyleManager.prototype =
 		this.stylesTablePivot = [];
 		this.stylesConditional = {};
 		this.stylesConditionalIterator = null;
+		/** @type {?Map<string, {entry: Object, index: number, owned: boolean}>} see beginPivotStyleRuns */
+		this.pivotStyleRuns = null;
 	}
 
+	/**
+	 * Until endPivotStyleRuns, an entry continuing the last one of the same columns and style just below extends it:
+	 * a tabular pivot whose first field changes on every row otherwise pushes one entry per row and level, millions
+	 * on a big one. Only where getStyle answers the same: no stripe, no horizontal border (which _getBorderIndex
+	 * draws from the range's first and last rows) and no entry pushed since covering the added rows (later entries
+	 * win). Called for one pivot at a time, so an entry never spans two of them.
+	 */
+	SheetMergedStyles.prototype.beginPivotStyleRuns = function() {
+		this.pivotStyleRuns = new Map();
+	};
+	SheetMergedStyles.prototype.endPivotStyleRuns = function() {
+		this.pivotStyleRuns = null;
+	};
 	SheetMergedStyles.prototype.setTablePivotStyle = function(range, xf, stripe) {
-		this.stylesTablePivot.push({xf: xf, range: range, stripe: stripe, borders: undefined});
+		var styles = this.stylesTablePivot;
+		var runs = this.pivotStyleRuns;
+		var border = xf && xf.border;
+		if (!runs || stripe || (border && (border.t || border.b || border.ih))) {
+			styles.push({xf: xf, range: range, stripe: stripe, borders: undefined});
+			return;
+		}
+		var key = range.c1 + ':' + range.c2;
+		var run = runs.get(key);
+		// the scan back is bounded: a pivot pushes a few entries per row
+		if (run && styles[run.index] === run.entry && run.entry.xf === xf && run.entry.range.r2 + 1 === range.r1 &&
+			styles.length - run.index <= 65) {
+			var clear = true;
+			for (var i = run.index + 1; i < styles.length && clear; ++i) {
+				clear = !styles[i].range.isIntersect(range);
+			}
+			if (clear) {
+				if (!run.owned) {
+					run.entry.range = run.entry.range.clone();
+					run.owned = true;
+				}
+				run.entry.range.r2 = range.r2;
+				return;
+			}
+		}
+		styles.push({xf: xf, range: range, stripe: stripe, borders: undefined});
+		runs.set(key, {entry: styles[styles.length - 1], index: styles.length - 1, owned: false});
 	};
 	SheetMergedStyles.prototype.clearTablePivotStyle = function(range) {
+		if (this.pivotStyleRuns) {
+			this.pivotStyleRuns.clear();
+		}
 		// One pass: a pivot styles its rows one by one, and splicing each of them out is quadratic on a big pivot
 		var styles = this.stylesTablePivot, kept = 0;
 		for (var i = 0; i < styles.length; ++i) {

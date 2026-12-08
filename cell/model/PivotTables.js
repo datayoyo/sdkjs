@@ -377,13 +377,31 @@ function PivotDataElem(dataLength, isCalculated) {
 	/**@type {Object<number, PivotDataElem>} */
 	this.subtotal = this.vals;
 	/**@type {StatisticOnlineAlgorithm[]} */
-	this.total = new Array(dataLength);
-	for (let i = 0; i < dataLength; ++i) {
-		this.total[i] = new AscCommonExcel.StatisticOnlineAlgorithm(!!isCalculated);
-	}
+	this.total = newPivotDataTotal(dataLength, isCalculated);
 	this.isCalculated = !!isCalculated;
 	this.isReady = false;
 	this.isProcess = false;
+}
+/**
+ * @param {number} key
+ * @return {PivotDataElem|undefined}
+ */
+PivotDataElem.prototype.getChild = function(key) {
+	return this.vals[key];
+};
+/**
+ * @param {number} key
+ * @return {PivotDataElem|undefined}
+ */
+PivotDataElem.prototype.getSubtotalChild = function(key) {
+	return this.subtotal[key];
+};
+function newPivotDataTotal(dataLength, isCalculated) {
+	const total = new Array(dataLength);
+	for (let i = 0; i < dataLength; ++i) {
+		total[i] = new AscCommonExcel.StatisticOnlineAlgorithm(!!isCalculated);
+	}
+	return total;
 }
 PivotDataElem.prototype.unionTotal = function(val, isCalculated){
 	this.isCalculated = isCalculated;
@@ -399,6 +417,102 @@ PivotDataElem.prototype.resetTotal = function () {
 		this.total[i].reset();
 	}
 }
+/**
+ * A node of the data tree getDataMap builds for a pivot without calculated items. A tabular pivot over every record
+ * of its source has about one node per record and row field, most of them with a single child. Its totals are
+ * allocated by the first record that ends on it, and _getDataMapTotal lets a node with a single child share that
+ * child's totals instead of summing into a copy (they are never reset in place).
+ * Inline (when nothing writes into the tree after the records are read: no label or value filter on a row or column
+ * field), a node also holds a single child in place of a dictionary keyed by the shared item index, one in
+ * dictionary mode per node. Its readers by key (getChild, getSubtotalChild) compare that key; `vals` makes a one-key
+ * object per read, for the readers that enumerate the children. Otherwise `vals` is a dictionary, as on
+ * PivotDataElem, which the filters edit.
+ * @constructor
+ * @extends {PivotDataElem}
+ * @param {boolean} inline
+ */
+function PivotDataElemCompact(inline) {
+	this._key = -1;
+	/**@type {?PivotDataElemCompact} */
+	this._child = null;
+	/**@type {?Object<number, PivotDataElemCompact>} */
+	this._vals = inline ? null : {};
+	/**@type {Object<number, PivotDataElem>|undefined} */
+	this._subtotal = undefined;
+	/**@type {?StatisticOnlineAlgorithm[]} */
+	this.total = null;
+	this.isCalculated = false;
+	this.isReady = false;
+	this.isProcess = false;
+}
+PivotDataElemCompact.prototype = Object.create(PivotDataElem.prototype);
+PivotDataElemCompact.prototype.constructor = PivotDataElemCompact;
+Object.defineProperty(PivotDataElemCompact.prototype, 'vals', {
+	get: function() {
+		if (this._vals) {
+			return this._vals;
+		}
+		const vals = {};
+		if (this._child) {
+			vals[this._key] = this._child;
+		}
+		return vals;
+	}
+});
+Object.defineProperty(PivotDataElemCompact.prototype, 'subtotal', {
+	get: function() {
+		return undefined !== this._subtotal ? this._subtotal : this.vals;
+	},
+	set: function(subtotal) {
+		this._subtotal = subtotal;
+	}
+});
+/**
+ * @param {number} key
+ * @return {PivotDataElemCompact|undefined}
+ */
+PivotDataElemCompact.prototype.getChild = function(key) {
+	if (this._vals) {
+		return this._vals[key];
+	}
+	if (!this._child) {
+		return undefined;
+	}
+	// as a dictionary would: a property name, so 0 and "0" find the child, null ("null") and undefined do not
+	if (typeof key === "number") {
+		return this._key === key ? this._child : undefined;
+	}
+	return typeof key === "string" && key === String(this._key) ? this._child : undefined;
+};
+/**
+ * @param {number} key
+ * @return {PivotDataElem|undefined}
+ */
+PivotDataElemCompact.prototype.getSubtotalChild = function(key) {
+	return undefined !== this._subtotal ? this._subtotal[key] : this.getChild(key);
+};
+/**
+ * @param {number} key
+ * @param {boolean} inline
+ * @return {PivotDataElemCompact}
+ */
+PivotDataElemCompact.prototype.getOrAddChild = function(key, inline) {
+	if (this._vals) {
+		return this._vals[key] || (this._vals[key] = new PivotDataElemCompact(inline));
+	}
+	if (!this._child) {
+		this._key = key;
+		return (this._child = new PivotDataElemCompact(inline));
+	}
+	if (this._key === key) {
+		return this._child;
+	}
+	this._vals = {};
+	this._vals[this._key] = this._child;
+	this._key = -1;
+	this._child = null;
+	return (this._vals[key] = new PivotDataElemCompact(inline));
+};
 /**
  * A calculated field is a cache field with a formula and no records. Like Excel, each cell sums the source fields the
  * formula names (through other calculated fields too) and applies the formula to those sums, totals included.
@@ -2453,15 +2567,19 @@ CT_PivotCacheRecords.prototype._getCalculatedIndexes = function(cacheFields, ind
 	}
 	return result;
 };
-CT_PivotCacheRecords.prototype._getDataMapFromFields = function(cacheFields, indexes, row, dataMap, dataLen, itemsWithDataMap) {
+CT_PivotCacheRecords.prototype._getDataMapFromFields = function(cacheFields, indexes, row, dataMap, dataLen, itemsWithDataMap, compact, inline) {
 	for (let i = 0; i < indexes.length; ++i) {
 		const index = indexes[i];
 		const sharedIndex = this._getGroupOrSharedRow(cacheFields, index, row);
 		if(sharedIndex >= 0) {
-			if (!dataMap.vals[sharedIndex]) {
-				dataMap.vals[sharedIndex] = new PivotDataElem(dataLen)
+			if (dataMap instanceof PivotDataElemCompact) {
+				dataMap = dataMap.getOrAddChild(sharedIndex, inline);
+			} else {
+				if (!dataMap.vals[sharedIndex]) {
+					dataMap.vals[sharedIndex] = compact ? new PivotDataElemCompact(inline) : new PivotDataElem(dataLen);
+				}
+				dataMap = dataMap.vals[sharedIndex];
 			}
-			dataMap = dataMap.vals[sharedIndex];
 			if (!itemsWithDataMap.has(index)) {
 				itemsWithDataMap.set(index, new Map());
 			}
@@ -2497,14 +2615,16 @@ CT_PivotCacheRecords.prototype._getGroupOrSharedRow = function(cacheFields, inde
 	return -1;
 };
 CT_PivotCacheRecords.prototype._getDataMapMergeSubtotal = function(rowMapFrom, rowMapTo, skipUnion) {
-	for (var i in rowMapFrom.subtotal) {
-		if (rowMapFrom.subtotal.hasOwnProperty(i)) {
-			var subTo = rowMapTo.subtotal[i];
+	var from = rowMapFrom.subtotal;
+	var to = rowMapTo.subtotal;
+	for (var i in from) {
+		if (from.hasOwnProperty(i)) {
+			var subTo = to[i];
 			if (!subTo) {
 				subTo = new PivotDataElem(rowMapTo.total.length);
-				rowMapTo.subtotal[i] = subTo;
+				to[i] = subTo;
 			}
-			var subFrom = rowMapFrom.subtotal[i];
+			var subFrom = from[i];
 			if(!skipUnion) {
 				subTo.unionTotal(subFrom, subFrom.isCalculated);
 			}
@@ -2525,24 +2645,32 @@ CT_PivotCacheRecords.prototype._getDataMapTrimBySubtotal = function(rowMapFrom, 
 };
 CT_PivotCacheRecords.prototype._getDataMapSubtotal = function(rowMap, rowIndex, rowIndexes) {
 	var i;
+	var vals = rowMap.vals;
 	if (rowIndex + 1 < rowIndexes.length) {
-		for (i in rowMap.vals) {
-			if (rowMap.vals.hasOwnProperty(i)) {
-				this._getDataMapSubtotal(rowMap.vals[i], rowIndex + 1, rowIndexes);
+		for (i in vals) {
+			if (vals.hasOwnProperty(i)) {
+				this._getDataMapSubtotal(vals[i], rowIndex + 1, rowIndexes);
 			}
 		}
 	}
 	if (rowIndex < rowIndexes.length) {
 		rowMap.subtotal = {};
-		for (i in rowMap.vals) {
-			if (rowMap.vals.hasOwnProperty(i)) {
-				this._getDataMapMergeSubtotal(rowMap.vals[i], rowMap);
+		for (i in vals) {
+			if (vals.hasOwnProperty(i)) {
+				this._getDataMapMergeSubtotal(vals[i], rowMap);
 			}
 		}
 	}
 };
 CT_PivotCacheRecords.prototype._getDataMapTotal = function(rowMap, index, length) {
 	var i;
+	if (rowMap instanceof PivotDataElemCompact) {
+		// a leaf (index === length) has no children and keeps the totals its records summed
+		if (index !== length) {
+			this._getDataMapTotalCompact(rowMap, index, length);
+		}
+		return;
+	}
 	if(index !== length){
 		rowMap.resetTotal(rowMap.getTotalCount());
 	}
@@ -2554,8 +2682,36 @@ CT_PivotCacheRecords.prototype._getDataMapTotal = function(rowMap, index, length
 		}
 	}
 };
+/**
+ * _getDataMapTotal of a compact node above the leaves. Its totals are never reset in place: they may be its child's.
+ * @param {PivotDataElemCompact} rowMap
+ * @param {number} index
+ * @param {number} length
+ */
+CT_PivotCacheRecords.prototype._getDataMapTotalCompact = function(rowMap, index, length) {
+	const vals = rowMap.vals;
+	const children = [];
+	for (let i in vals) {
+		if (vals.hasOwnProperty(i)) {
+			this._getDataMapTotal(vals[i], index + 1, length);
+			children.push(vals[i]);
+		}
+	}
+	if (1 === children.length) {
+		rowMap.total = children[0].total;
+		return;
+	}
+	// records ending above the leaves count for nothing here, as when the totals are reset
+	rowMap.total = newPivotDataTotal(rowMap.total ? rowMap.total.length : children[0].total.length, false);
+	for (let j = 0; j < children.length; ++j) {
+		rowMap.unionTotal(children[j], false);
+	}
+};
 CT_PivotCacheRecords.prototype._getDataMapRowToTotal = function(cacheFields, row, rowMapCur, dataFields, calculatedFields) {
 	var i, val, total;
+	if (!rowMapCur.total) {
+		rowMapCur.total = newPivotDataTotal(dataFields.length, false);
+	}
 	for (i = 0; i < rowMapCur.total.length; ++i) {
 		total = rowMapCur.total[i];
 		if (calculatedFields && calculatedFields[i]) {
@@ -2606,6 +2762,8 @@ CT_PivotCacheRecords.prototype._getDataMapRowToCalculated = function(cacheFields
 /**
  * @param {{
  * dataMap: PivotDataElem,
+ * compact: boolean,
+ * inline: boolean,
  * cacheFields: CT_CacheField[],
  * labelFilters: Array,
  * indexes: number[]
@@ -2628,7 +2786,7 @@ CT_PivotCacheRecords.prototype._getDataMapSkeleton = function(options) {
 			continue;
 		}
 		this.fillVisibleFields(cacheFields, row, cacheFieldsWithData);
-		curr = this._getDataMapFromFields(cacheFields,indexes, row, curr, dataFields.length, itemsWithDataMap);
+		curr = this._getDataMapFromFields(cacheFields,indexes, row, curr, dataFields.length, itemsWithDataMap, options.compact, options.inline);
 		this._getDataMapRowToTotal(cacheFields, row, curr, dataFields, options.calculatedFields);
 	}
 	return dataMap;
@@ -2637,7 +2795,7 @@ CT_PivotCacheRecords.prototype._getElem = function(dataMap, itemsMapArray) {
 	let res = dataMap;
 	for (let i = 0; i < itemsMapArray.length; i += 1) {
 		const itemIndex = itemsMapArray[i][1];
-		res = res && res.vals[itemIndex];
+		res = res && res.getChild(itemIndex);
 	}
 	return res;
 };
@@ -2963,6 +3121,11 @@ CT_PivotCacheRecords.prototype.getDataMap = function(options) {
 	}
 	dataMap = this._getDataMapSkeleton({
 		dataMap: dataMap,
+		// see PivotDataElemCompact: calculated items read and write totals before _getDataMapTotal, the filters on a row
+		// or column field delete from the tree
+		compact: !hasCalculatedItems,
+		inline: !hasCalculatedItems && 0 === filters.labelFiltersRowCols.length &&
+			0 === options.filterMaps.valueFilters.length,
 		cacheFields: options.cacheFields,
 		labelFilters: filters.labelFiltersOther,
 		indexes: indexes,
@@ -5518,7 +5681,8 @@ CT_pivotTableDefinition.prototype.updateRowColItems = function () {
 		indexValues = this.getColumnFieldsValuesIndex();
 		this._updateRowColItemsRecursively({
 			index: 0,
-			dataMap: {vals: dataRow.subtotal},
+			// the columns' root: the row root's subtotals, read like a node's children
+			dataMap: {vals: dataRow.subtotal, getChild: PivotDataElem.prototype.getChild},
 			items: colItems.i,
 			fields: colFields,
 			isCol: true,
@@ -5627,9 +5791,9 @@ CT_pivotTableDefinition.prototype._updateRowColItemsRecursively = function(optio
 				});
 				const sign = Asc.c_oAscSortOptions.Ascending == pivotField.sortType ? 1 : -1;
 				sortedPivotItems.sort(function(a, b) {
-					let aDataMap = dataMap.vals[a.item.x];
+					let aDataMap = dataMap.getChild(a.item.x);
 					aDataMap = aDataMap && aDataMap.total[sortDataIndex].getCellValue(dataField.subtotal, Asc.c_oAscItemType.Default, Asc.c_oAscItemType.Default, Asc.c_oAscItemType.Default);
-					let bDataMap = dataMap.vals[b.item.x];
+					let bDataMap = dataMap.getChild(b.item.x);
 					bDataMap = bDataMap && bDataMap.total[sortDataIndex].getCellValue(dataField.subtotal, Asc.c_oAscItemType.Default, Asc.c_oAscItemType.Default, Asc.c_oAscItemType.Default);
 					let res = 0;
 					if (aDataMap && aDataMap.type === AscCommon.CellValueType.Number && bDataMap && bDataMap.type === AscCommon.CellValueType.Number) {
@@ -5646,7 +5810,7 @@ CT_pivotTableDefinition.prototype._updateRowColItemsRecursively = function(optio
 					const itemIndex = sortedPivotItem.index;
 					const item = sortedPivotItem.item;
 					if (Asc.c_oAscItemType.Data === item.t) {
-						let subDataMap = dataMap.vals[item.x];
+						let subDataMap = dataMap.getChild(item.x);
 						if (!subDataMap && (showAll || pivotField.showAll)) {
 							showAll = showAll || pivotField.showAll;
 							subDataMap = new PivotDataElem(dataFieldsLength);
@@ -5681,7 +5845,7 @@ CT_pivotTableDefinition.prototype._updateRowColItemsRecursively = function(optio
 					const indexItem = present ? present[k] : k;
 					const item = pivotField.items.item[indexItem];
 					if (Asc.c_oAscItemType.Data === item.t) {
-						let subDataMap = dataMap.vals[item.x];
+						let subDataMap = dataMap.getChild(item.x);
 						if (!subDataMap && (showAll || pivotField.showAll)) {
 							showAll = showAll || pivotField.showAll;
 							subDataMap = new PivotDataElem(dataFieldsLength);
@@ -11443,7 +11607,7 @@ PivotDataManager.prototype.getDataElemVal = function(arrayV, cachedDepth, rowIte
 		if (fieldIndex !== AscCommonExcel.st_VALUES && curr) {
 			const v = arrayV[i];
 			const item = this.getItem(fieldIndex, v);
-			curr = curr.vals[item.x];
+			curr = curr.getChild(item.x);
 			resFieldIndex = fieldIndex;
 			resSubtotalType = pivotFields[fieldIndex].getSubtotalType();
 			resItemSd = item.sd;
@@ -11482,7 +11646,7 @@ PivotDataManager.prototype.getDataElemSubtotal = function(arrayV, cachedDepth, v
 		if (fieldIndex !== AscCommonExcel.st_VALUES && curr) {
 			const v = arrayV[i];
 			const item = this.getItem(fieldIndex, v);
-			curr = curr.subtotal[item.x];
+			curr = curr.getSubtotalChild(item.x);
 		}
 		this.colCache.push(curr);
 	}
